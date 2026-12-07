@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -55,7 +56,118 @@ bool usable_id(const std::string& id) {
     });
 }
 
+constexpr const char* kReleaseUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+
+// $XDG_DATA_HOME/cardtube/yt-dlp, else ~/.local/share/cardtube/yt-dlp.
+std::string own_directory() {
+#if defined(_WIN32)
+    return {};
+#else
+    std::string base;
+    if (const char* data = std::getenv("XDG_DATA_HOME"); data && data[0] != '\0') {
+        base = data;
+    }
+    else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        base = std::string(home) + "/.local/share";
+    }
+    else {
+        return {};
+    }
+    return base + "/cardtube/yt-dlp";
+#endif
+}
+
+std::string own_binary() {
+    const std::string directory = own_directory();
+    return directory.empty() ? std::string{} : directory + "/yt-dlp";
+}
+
+bool have_own_binary() {
+    const std::string path = own_binary();
+    return !path.empty() && platform::command_exists(path);
+}
+
+UpdateResult fetch_own(int timeout_ms) {
+    UpdateResult result;
+    const std::string directory = own_directory();
+    if (directory.empty()) {
+        result.message = "no home folder to keep yt-dlp in";
+        return result;
+    }
+    if (!platform::command_exists("curl") || !platform::command_exists("python3")) {
+        result.message = "updating yt-dlp needs curl and python3";
+        return result;
+    }
+
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    const std::string zip = directory + "/yt-dlp.zip.part";
+    const auto download = platform::run_command(
+        {"curl", "-fsSL", "--max-time", "150", "-o", zip, kReleaseUrl}, timeout_ms);
+    if (!download.started || download.timed_out || download.exit_code != 0) {
+        std::filesystem::remove(zip, error);
+        result.message = download.timed_out ? "yt-dlp download timed out"
+                                             : "could not download yt-dlp";
+        return result;
+    }
+
+    // Unpacked, Python keeps its bytecode next to the sources: on the
+    // Cardputer Zero `--version` takes about 2 s, against about 7 s from the
+    // zip, and every search and play starts yt-dlp again.
+    const std::string fresh = directory + "/lib.new";
+    std::filesystem::remove_all(fresh, error);
+    const auto unpack = platform::run_command(
+        {"python3", "-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])", zip,
+         fresh},
+        60000);
+    std::filesystem::remove(zip, error);
+    if (!unpack.started || unpack.exit_code != 0 ||
+        !std::filesystem::exists(fresh + "/__main__.py", error)) {
+        std::filesystem::remove_all(fresh, error);
+        result.message = "the yt-dlp download was not a release";
+        return result;
+    }
+
+    const std::string lib = directory + "/lib";
+    std::filesystem::remove_all(lib, error);
+    std::filesystem::rename(fresh, lib, error);
+    if (error) {
+        result.message = "could not install yt-dlp: " + error.message();
+        return result;
+    }
+
+    const std::string wrapper = own_binary();
+    {
+        std::ofstream out(wrapper, std::ios::trunc);
+        out << "#!/bin/sh\nexec python3 \"$(dirname \"$0\")/lib\" \"$@\"\n";
+        if (!out) {
+            result.message = "could not write " + wrapper;
+            return result;
+        }
+    }
+    std::filesystem::permissions(wrapper,
+                                 std::filesystem::perms::owner_all |
+                                     std::filesystem::perms::group_read |
+                                     std::filesystem::perms::group_exec |
+                                     std::filesystem::perms::others_read |
+                                     std::filesystem::perms::others_exec,
+                                 error);
+
+    const auto check = platform::run_command({wrapper, "--version"}, 30000);
+    if (!check.started || check.exit_code != 0) {
+        result.message = "the new yt-dlp does not start";
+        return result;
+    }
+    result.ok = true;
+    result.message = "yt-dlp " + platform::trim_copy(check.output) + " installed for CardTube";
+    return result;
+}
+
 } // namespace
+
+std::string binary() {
+    return have_own_binary() ? own_binary() : std::string("yt-dlp");
+}
 
 std::string DependencyStatus::summary() const {
     std::string missing;
@@ -84,7 +196,8 @@ SearchResult search(const std::string& query, int limit, int timeout_ms) {
         result.error = "the search box is empty";
         return result;
     }
-    if (!platform::command_exists("yt-dlp")) {
+    const std::string ytdlp = binary();
+    if (!platform::command_exists(ytdlp)) {
         result.error = "yt-dlp is not installed";
         return result;
     }
@@ -97,7 +210,7 @@ SearchResult search(const std::string& query, int limit, int timeout_ms) {
         "%(id)s" + std::string(kSearchSeparator) + "%(title)s" + kSearchSeparator +
         "%(channel,uploader,uploader_id)s" + kSearchSeparator + "%(duration)s";
 
-    const auto command = platform::run_command({"yt-dlp",
+    const auto command = platform::run_command({ytdlp,
                                                "--flat-playlist",
                                                "--no-warnings",
                                                "--ignore-errors",
@@ -234,7 +347,7 @@ bool thumbnail_cached(const std::string& video_id) {
 }
 
 std::string version() {
-    const auto command = platform::run_command({"yt-dlp", "--version"}, 6000);
+    const auto command = platform::run_command({binary(), "--version"}, 30000);
     if (!command.started || command.exit_code != 0) {
         return {};
     }
@@ -243,25 +356,25 @@ std::string version() {
 
 UpdateResult update(int timeout_ms) {
     UpdateResult result;
-    if (!platform::command_exists("yt-dlp")) {
-        result.message = "yt-dlp is not installed";
-        return result;
+    const bool had_own = have_own_binary();
+    if (!had_own && platform::command_exists("yt-dlp")) {
+        const auto command = platform::run_command({"yt-dlp", "-U"}, timeout_ms);
+        const std::string output = platform::trim_copy(command.output + "\n" + command.error);
+        if (command.timed_out) {
+            result.message = "yt-dlp update timed out";
+            return result;
+        }
+        if (command.started && command.exit_code == 0) {
+            result.ok = true;
+            result.message = output.empty() ? "yt-dlp is already up to date" : output;
+        }
     }
-
-    const auto command = platform::run_command({"yt-dlp", "-U"}, timeout_ms);
-    const std::string output = platform::trim_copy(command.output + "\n" + command.error);
-    result.ok = command.started && !command.timed_out && command.exit_code == 0;
-    if (command.timed_out) {
-        result.message = "yt-dlp update timed out";
-    }
-    else if (result.ok) {
-        result.message = output.empty() ? "yt-dlp is already up to date" : output;
-    }
-    else if (!output.empty()) {
-        result.message = output;
-    }
-    else {
-        result.message = "yt-dlp could not update itself (try `sudo pip install -U yt-dlp`)";
+    if (!result.ok) {
+        result = fetch_own(timeout_ms);
+        if (result.ok && !had_own) {
+            // The audio player's mpv started with the old yt-dlp.
+            result.message += ". Restart CardTube to play with it";
+        }
     }
 
     // Keep messages compact: the toast only has a couple of lines.
@@ -275,7 +388,7 @@ UpdateResult update(int timeout_ms) {
 
 DependencyStatus dependencies() {
     DependencyStatus status;
-    status.ytdlp = platform::command_exists("yt-dlp");
+    status.ytdlp = platform::command_exists(binary());
     status.mpv = platform::command_exists("mpv");
     status.curl = platform::command_exists("curl");
     return status;
