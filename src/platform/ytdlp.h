@@ -53,11 +53,16 @@ std::string thumbnail_source(const std::string& video_id);
 
 bool thumbnail_cached(const std::string& video_id);
 
+// The yt-dlp to run: CardTube's own copy once `update()` fetched one,
+// otherwise the one on PATH.
+std::string binary();
+
 // `yt-dlp --version`, empty when yt-dlp is missing or fails.
 std::string version();
 
-// Runs `yt-dlp -U`. Some installations are managed by the package manager and
-// refuse self updates; the message explains what happened.
+// Runs `yt-dlp -U`. A copy the package manager owns refuses that, and a
+// system that gives apps no root can't use pip either, so CardTube then
+// fetches the current release into its own data folder and uses that copy.
 UpdateResult update(int timeout_ms = 180000);
 
 DependencyStatus dependencies();

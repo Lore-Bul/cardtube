@@ -170,6 +170,7 @@ bool spawn_daemon(int volume_percent) {
         "--demuxer-max-back-bytes=8MiB",
         "--volume=" + volume,
         "--ytdl-format=" + ytdlp::format_selector(false, "best"),
+        "--script-opts=ytdl_hook-ytdl_path=" + ytdlp::binary(),
         "--input-ipc-server=" + g_socket_path,
     };
 

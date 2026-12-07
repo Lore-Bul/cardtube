@@ -132,6 +132,7 @@ bool spawn(const std::string& url,
         "--hwdec=auto-safe",
         "--volume=" + std::to_string(std::max(0, std::min(100, volume_percent))),
         "--ytdl-format=" + platform::ytdlp::format_selector(true, quality),
+        "--script-opts=ytdl_hook-ytdl_path=" + platform::ytdlp::binary(),
     };
     args.insert(args.end(), video_args.begin(), video_args.end());
     args.push_back(url);
