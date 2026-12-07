@@ -1495,6 +1495,29 @@ bool BaseViewModel::handle_key(uint32_t key, const char* key_name, bool long_pre
         return false;
     }
 
+    // The arrows are printed on ; . , / and need Fn. Away from the search
+    // box nothing is typed, so a bare press moves too. Results keeps / for
+    // going back to search.
+    if (model_.current_page() != model::AppPage::Search &&
+        !(key == '/' && model_.current_page() == model::AppPage::Results)) {
+        switch (key) {
+            case ';':
+                key = LV_KEY_UP;
+                break;
+            case '.':
+                key = LV_KEY_DOWN;
+                break;
+            case ',':
+                key = LV_KEY_LEFT;
+                break;
+            case '/':
+                key = LV_KEY_RIGHT;
+                break;
+            default:
+                break;
+        }
+    }
+
     if (key == LV_KEY_NEXT) {
         cycle_page(1);
         return true;
